@@ -296,58 +296,106 @@ def get_ticker_listing():
     return tickers
 
 
-def download_etf_data(period='full', timeframe='1day'):
+def download_etf_data(period='full', timeframe='1day', target_tickers=None):
     """Download ETF data from the API."""
     url = f"{API_BASE_URL}/data_file"
-    params = {
-        'type': 'etf',
-        'period': period,
-        'timeframe': timeframe,
-        'userid': USER_ID
-    }
     
     print(f"Downloading ETF data (period={period}, timeframe={timeframe})...")
-    print("This may take several minutes for full historical data...")
     
-    response = requests.get(url, params=params, stream=True)
-    response.raise_for_status()
-    
-    return response.content
-
-
-def parse_zip_data(zip_content, target_tickers=None):
-    """Parse the zip archive and extract CSV data into DataFrames."""
-    all_data = {}
-    
-    with zipfile.ZipFile(io.BytesIO(zip_content)) as zf:
-        file_list = zf.namelist()
-        print(f"Found {len(file_list)} files in archive")
+    if period == 'full' and target_tickers:
+        # For full period, we need to download by ticker range
+        # Group tickers by first letter
+        ticker_ranges = set()
+        for ticker in target_tickers:
+            if ticker:
+                ticker_ranges.add(ticker[0].upper())
         
-        for filename in file_list:
-            if filename.endswith('.txt') or filename.endswith('.csv'):
-                # Extract ticker from filename
-                ticker = os.path.splitext(os.path.basename(filename))[0]
-                
-                # Only parse target tickers if specified
-                if target_tickers and ticker not in target_tickers:
-                    continue
-                
-                with zf.open(filename) as f:
-                    try:
-                        # Read CSV data
-                        df = pd.read_csv(f, header=None, 
-                                        names=['DateTime', 'Open', 'High', 'Low', 'Close', 'Volume'])
-                        
-                        # Parse datetime
-                        df['DateTime'] = pd.to_datetime(df['DateTime'])
-                        df.set_index('DateTime', inplace=True)
-                        
-                        all_data[ticker] = df
-                        
-                    except Exception as e:
-                        print(f"Error parsing {filename}: {e}")
+        print(f"Downloading {len(ticker_ranges)} ticker ranges: {sorted(ticker_ranges)}")
+        
+        all_zip_contents = []
+        for letter in sorted(ticker_ranges):
+            params = {
+                'type': 'etf',
+                'period': period,
+                'timeframe': timeframe,
+                'ticker_range': letter,
+                'userid': USER_ID
+            }
+            
+            print(f"  Downloading range '{letter}'...", end=' ', flush=True)
+            response = requests.get(url, params=params, allow_redirects=True)
+            response.raise_for_status()
+            
+            if len(response.content) > 100:  # Valid zip file
+                all_zip_contents.append(response.content)
+                print(f"{len(response.content) / (1024*1024):.2f} MB")
+            else:
+                print("skipped (no data)")
+        
+        return all_zip_contents
+    else:
+        # For other periods, single download
+        params = {
+            'type': 'etf',
+            'period': period,
+            'timeframe': timeframe,
+            'userid': USER_ID
+        }
+        
+        print("This may take a few minutes...")
+        response = requests.get(url, params=params, allow_redirects=True)
+        response.raise_for_status()
+        
+        return [response.content]
+
+
+def parse_zip_data(zip_contents, target_tickers=None):
+    """Parse zip archives and extract CSV data into DataFrames."""
+    all_data = {}
+    total_files = 0
     
-    print(f"Successfully parsed {len(all_data)} ETF datasets")
+    # Handle both single content and list of contents
+    if not isinstance(zip_contents, list):
+        zip_contents = [zip_contents]
+    
+    for zip_content in zip_contents:
+        if len(zip_content) < 100:
+            continue
+            
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_content)) as zf:
+                file_list = zf.namelist()
+                total_files += len(file_list)
+                
+                for filename in file_list:
+                    if filename.endswith('.txt') or filename.endswith('.csv'):
+                        # Extract ticker from filename (e.g., "EWJ_full_1day_UNADJUSTED.txt" -> "EWJ")
+                        basename = os.path.basename(filename)
+                        ticker = basename.split('_')[0]
+                        
+                        # Only parse target tickers if specified
+                        if target_tickers and ticker not in target_tickers:
+                            continue
+                        
+                        with zf.open(filename) as f:
+                            try:
+                                # Read CSV data
+                                df = pd.read_csv(f, header=None, 
+                                                names=['DateTime', 'Open', 'High', 'Low', 'Close', 'Volume'])
+                                
+                                # Parse datetime
+                                df['DateTime'] = pd.to_datetime(df['DateTime'])
+                                df.set_index('DateTime', inplace=True)
+                                
+                                all_data[ticker] = df
+                                
+                            except Exception as e:
+                                print(f"Error parsing {filename}: {e}")
+        except zipfile.BadZipFile:
+            continue
+    
+    print(f"Found {total_files} files in archives")
+    print(f"Successfully parsed {len(all_data)} target ETF datasets")
     return all_data
 
 
@@ -599,12 +647,13 @@ def main():
     
     # Download historical data
     print("\n" + "=" * 70)
-    zip_content = download_etf_data(period='full', timeframe='1day')
-    print(f"Downloaded {len(zip_content) / (1024*1024):.2f} MB of data")
+    zip_contents = download_etf_data(period='full', timeframe='1day', target_tickers=available_targets)
+    total_size = sum(len(z) for z in zip_contents) / (1024*1024)
+    print(f"Total downloaded: {total_size:.2f} MB of data")
     
     # Parse the data (only target tickers to save memory)
     print("\n" + "=" * 70)
-    all_data = parse_zip_data(zip_content, target_tickers=available_targets)
+    all_data = parse_zip_data(zip_contents, target_tickers=available_targets)
     
     # Create plots
     print("\n" + "=" * 70)
